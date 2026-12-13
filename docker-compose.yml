@@ -1,0 +1,33 @@
+services:
+  mychat:
+    build: .
+    image: mychat
+    restart: unless-stopped
+    stop_grace_period: 25s
+    env_file:
+      - .env
+    ports:
+      - "53117:53117"
+    environment:
+      PORT: "53117"
+      GOMAXPROCS: "1"
+      GOMEMLIMIT: "32MiB"
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "/mychat", "-healthcheck"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"
