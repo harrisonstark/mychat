@@ -1,25 +1,27 @@
 # mychat
 
-A small Instagram webhook. When someone comments your keyword, it sends them one private DM. You choose the word, the message, and which extras are on. Nothing in the default message is a promotion.
+A small keyword responder. Instagram is a webhook: when someone comments your keyword, it sends them one private DM. YouTube and TikTok are pollers: the same keyword gets one public reply, because those platforms cannot send the Instagram-style private reply. You choose the word, the message, and which extras are on. Nothing in the default message is a promotion.
 
 Instagram adds its own line, “messaged you about a comment you made on their post,” and the See Post link. This service only sends the message under that.
 
-It does not reply in public unless you turn a public reply on. It does not message anyone who has not commented or, if you enable it, DM'd the keyword.
+On Instagram it does not reply in public unless you turn a public reply on. It does not message anyone who has not commented or, if you enable it, DM'd the keyword.
 
-The process listens on **port 53117**. Put nginx with HTTPS in front of it. Meta will not call a bare HTTP address.
+On YouTube and TikTok the public reply is `INVITE_TEXT`, plus `LINK_URL` on its own line when that link is set. Each person gets that reply once per video.
+
+The process listens on **port 53117**. Put nginx with HTTPS in front of it. Meta will not call a bare HTTP address. YouTube and TikTok do not need a public webhook.
 
 ## Run
 
 ```powershell
 copy .env.example .env
-# fill META_APP_SECRET, META_VERIFY_TOKEN, IG_ACCESS_TOKEN, IG_USER_ID
+# fill Instagram secrets, YouTube secrets, TikTok secrets, or a combination
 docker compose up -d --build --force-recreate
 docker compose logs -f
 ```
 
 `--force-recreate` is required after every `.env` edit. A plain `up` leaves the old environment in the existing container.
 
-`http://127.0.0.1:53117/health` returns `ok` once the four secrets are set. A blank `.env` leaves the container up and unhealthy instead of restarting. Do not publish `/health` on the public site.
+`http://127.0.0.1:53117/health` returns `ok` once one complete platform is set. Instagram needs the four Meta/IG secrets. YouTube needs the four YT secrets. TikTok needs the four TT secrets. A half-filled platform keeps the process up and unhealthy. A blank `.env` does the same instead of restarting. Do not publish `/health` on the public site.
 
 The container is `restart: unless-stopped`. Docker itself has to start on boot (Docker Desktop “start when you sign in”, or `systemctl enable --now docker` on Linux). Do not `docker compose stop` if you want it back after a reboot.
 
@@ -51,8 +53,16 @@ Every behavior is a variable in `.env`. `on` and `off` are the only switch value
 | `IG_TOKEN_REFRESH` | `off` | `on` only for an Instagram Login token on `graph.instagram.com`. |
 | `PORT` | `53117` | |
 | `BIND` | `0.0.0.0` | |
+| `YT_REPLY_TEXT` | invite, plus link | Public YouTube reply. |
+| `YT_POLL_SECONDS` | `60` | How often to check YouTube comments. |
+| `YT_LOOKBACK_HOURS` | `24` | Ignore older YouTube comments. |
+| `YT_MAX_REPLIES` | `150` | Daily YouTube reply cap. |
+| `TT_REPLY_TEXT` | invite, plus link | Public TikTok reply. |
+| `TT_POLL_SECONDS` | `60` | How often to check TikTok comments. Minimum 60. |
+| `TT_LOOKBACK_HOURS` | `24` | Ignore older TikTok comments. |
+| `TT_MAX_REPLIES` | `150` | Daily TikTok reply cap. |
 
-At least one of `COMMENTS`, `LIVE_COMMENTS`, or `DMS` must be `on`.
+At least one of `COMMENTS`, `LIVE_COMMENTS`, or `DMS` must be `on` when Instagram is enabled. Leave a platform's secrets blank to skip that platform.
 
 Secret minimums, reported by length if they fail: `META_APP_SECRET` 32, `META_VERIFY_TOKEN` 24, `IG_ACCESS_TOKEN` 40, `IG_USER_ID` 5–32 digits.
 
@@ -109,6 +119,53 @@ Older apps use Instagram Login instead of Unified Login.
 - The token is a long-lived user token, about 60 days. Set `IG_TOKEN_REFRESH=on` or replace `IG_ACCESS_TOKEN` and recreate the container.
 - The numeric id comes from the Instagram Login user id, not from `assigned_instagram_accounts`.
 
+## YouTube
+
+YouTube has no comment webhooks and no DMs. This process polls the official YouTube Data API and posts one public reply on your own channel.
+
+1. Create a Google Cloud project, enable **YouTube Data API v3**, and create an OAuth client of type Desktop or Web.
+2. Add this authorized redirect URI: `http://127.0.0.1:53682/youtube/callback`
+3. Put the client id and secret in `YT_CLIENT_ID` and `YT_CLIENT_SECRET`.
+4. On a computer with a browser, not inside the container, run:
+
+```powershell
+$env:YT_CLIENT_ID="..."
+$env:YT_CLIENT_SECRET="..."
+go run ./cmd/server -youtube-auth
+```
+
+5. Sign in as the channel owner and allow access. Copy `YT_REFRESH_TOKEN` into `.env`.
+6. Put the channel id (`UC…`) in `YT_CHANNEL_ID`.
+7. Publish the OAuth consent screen to Production before relying on the token. An External app left in Testing issues refresh tokens that die after 7 days. Tokens minted while Testing stay short-lived, so run `-youtube-auth` again after publishing.
+
+The poller checks new comments about once a minute. It answers comments from the last 24 hours, skips comments from your own channel, and skips a thread that already has your reply text or link. Shorts comments use the same path. Live chat and community posts are out of scope.
+
+Default daily cap is 150 replies. Each reply costs 50 units, and listing comments costs extra, so the cap stays inside YouTube's default 10,000-unit quota for a quiet channel. After a quota error the poller waits until midnight Pacific.
+
+## TikTok
+
+TikTok comment-to-DM is only available for some Business accounts in a few countries. The reliable official path is the Accounts API: list comments on your own videos and post a public reply.
+
+1. Create a TikTok API for Business app and complete the Accounts API Access Application Form.
+2. Enable Account Media and Account Comment, including comment manage.
+3. Add a TikTok account holder redirect URL. It must be HTTPS, end with `/`, and have no port. Example: `https://example.com/tiktok/callback/`
+4. Put the App ID in `TT_CLIENT_KEY` and the secret in `TT_CLIENT_SECRET`.
+5. On a computer with a browser, not inside the container, run:
+
+```powershell
+$env:TT_CLIENT_KEY="..."
+$env:TT_CLIENT_SECRET="..."
+$env:TT_REDIRECT_URI="https://example.com/tiktok/callback/"
+go run ./cmd/server -tiktok-auth
+```
+
+6. Sign in as the TikTok account owner and allow `video.list`, `comment.list`, and `comment.list.manage`. After the redirect, paste the `code` or the full redirect URL.
+7. Copy `TT_REFRESH_TOKEN` and `TT_OPEN_ID` into `.env`.
+
+The poller checks the latest 20 videos about once a minute. It answers comments from the last 24 hours, skips comments from your own account, and skips a thread that already has your reply text or link. Access tokens last about a day and are refreshed in memory. Refresh tokens last about a year. The container cannot save a rotated refresh token, so if polling fails with an auth error after a recreate, run `-tiktok-auth` again.
+
+Default daily cap is 150 replies. After a rate-limit error the poller waits five minutes.
+
 ## nginx
 
 TLS stays on the public host. Proxy to the computer running the container over HTTP. The container does not speak TLS. Forward `X-Hub-Signature-256` unchanged.
@@ -156,12 +213,14 @@ Meta’s verify button sends `GET /webhook?hub.mode=subscribe&hub.verify_token=.
 - Meta retries are ignored after a successful send.
 - The send happens in the background. The webhook answers as soon as the event is queued.
 - Logs include the comment id or user id and Graph’s status code. They do not include the token, the app secret, or the comment text.
+- YouTube and TikTok use the same `KEYWORD`, `MATCH_INSIDE_WORD`, and `MATCH_FUZZY` rules. A nested match is answered on that parent thread. One reply per person per video.
 
 ## Security
 
 - The webhook body is checked with HMAC-SHA256 (`X-Hub-Signature-256`). The verify token is compared as a hash so its length does not leak.
 - The access token is sent as a bearer header. It is not put in the URL or the log.
 - Graph calls do not follow redirects and do not use an environment proxy. Only `graph.facebook.com` and `graph.instagram.com` are allowed.
+- YouTube calls are limited to `youtube.googleapis.com` and `www.googleapis.com`. TikTok calls are limited to `business-api.tiktok.com`. Access tokens stay in headers, not URLs or logs.
 - The image is a static binary on scratch, user 65532, read-only, all capabilities dropped, no new privileges, 64 MB memory, 64 processes.
 
 ## When something looks wrong
