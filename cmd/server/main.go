@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -13,19 +14,34 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"mychat/internal/config"
 	"mychat/internal/dedup"
 	"mychat/internal/meta"
+	"mychat/internal/tiktok"
 	"mychat/internal/webhook"
+	"mychat/internal/youtube"
 )
 
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
 	log.SetPrefix("")
 
-	if len(os.Args) == 2 && os.Args[1] == "-healthcheck" {
-		os.Exit(healthcheck())
+	if len(os.Args) == 2 {
+		switch os.Args[1] {
+		case "-healthcheck":
+			os.Exit(healthcheck())
+		case "-youtube-auth":
+			runAuth("youtube", youtube.AuthFromEnv)
+			return
+		case "-tiktok-auth":
+			runAuth("tiktok", tiktok.AuthFromEnv)
+			return
+		case "-h", "-help", "--help":
+			fmt.Fprintf(os.Stderr, "usage: mychat [-healthcheck|-youtube-auth|-tiktok-auth]\n")
+			return
+		}
 	}
 
 	cfg, err := config.Load()
@@ -37,14 +53,81 @@ func main() {
 	}
 
 	seen := dedup.New(8192)
+	jobs := make(chan webhook.Job, 512)
+	var wg sync.WaitGroup
+	handler, igClient := instagramHandler(cfg, seen, jobs, &wg)
+
+	srv := &http.Server{
+		Addr:              cfg.Addr(),
+		Handler:           logRequests(handler),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 14,
+		ErrorLog:          log.Default(),
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if cfg.Instagram && cfg.RefreshToken && strings.Contains(cfg.GraphBaseURL, "://graph.instagram.com") {
+		go refreshLoop(ctx, igClient)
+		log.Printf("token refresh on")
+	}
+	if cfg.YouTube {
+		startYouTube(ctx, cfg, &wg)
+	}
+	if cfg.TikTok {
+		startTikTok(ctx, cfg, &wg)
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		if cfg.Instagram {
+			close(jobs)
+		}
+	}()
+
+	log.Printf("listening addr=%s keyword=%s instagram=%t youtube=%t tiktok=%t comments=%t live=%t dms=%t",
+		cfg.Addr(), cfg.Keyword, cfg.Instagram, cfg.YouTube, cfg.TikTok, cfg.Comments, cfg.LiveComments, cfg.DMs)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("server: %s", err.Error())
+	}
+	wg.Wait()
+}
+
+func runAuth(name string, auth func(context.Context) error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := auth(ctx); err != nil {
+		log.Printf("%s auth: %s", name, err.Error())
+		os.Exit(1)
+	}
+}
+
+func instagramHandler(cfg config.Config, seen *dedup.Set, jobs chan webhook.Job, wg *sync.WaitGroup) (http.Handler, *meta.Client) {
+	if !cfg.Instagram {
+		close(jobs)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/health" && r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "ok\n")
+				return
+			}
+			http.NotFound(w, r)
+		}), nil
+	}
+
 	client := meta.New(cfg.GraphBaseURL, cfg.GraphVersion, cfg.AccessToken, meta.Copy{
 		Invite:    cfg.InviteText,
 		LinkTitle: cfg.LinkTitle,
 		LinkURL:   cfg.LinkURL,
 	}, nil)
-	jobs := make(chan webhook.Job, 512)
-
-	var wg sync.WaitGroup
 	for range 2 {
 		wg.Add(1)
 		go func() {
@@ -54,8 +137,7 @@ func main() {
 			}
 		}()
 	}
-
-	handler := &webhook.Handler{
+	return &webhook.Handler{
 		AppSecret:   cfg.AppSecret,
 		VerifyToken: cfg.VerifyToken,
 		IGUserID:    cfg.IGUserID,
@@ -81,41 +163,73 @@ func main() {
 				return webhook.ErrBusy
 			}
 		},
+	}, client
+}
+
+func startYouTube(ctx context.Context, cfg config.Config, wg *sync.WaitGroup) {
+	yt := youtube.New(cfg.YTAPIBaseURL, cfg.YTClientID, cfg.YTClientSecret, cfg.YTRefreshToken, nil)
+	mineCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	mine, mineErr := yt.MineChannel(mineCtx)
+	cancel()
+	if mineErr != nil {
+		log.Printf("youtube channel check failed: %s", mineErr.Error())
 	}
-
-	srv := &http.Server{
-		Addr:              cfg.Addr(),
-		Handler:           logRequests(handler),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    1 << 14,
-		ErrorLog:          log.Default(),
+	if mineErr == nil && mine != cfg.YTChannelID {
+		log.Printf("youtube channel mismatch token=%s env=%s", mine, cfg.YTChannelID)
+		return
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if cfg.RefreshToken && strings.Contains(cfg.GraphBaseURL, "://graph.instagram.com") {
-		go refreshLoop(ctx, client)
-		log.Printf("token refresh on")
+	poller := &youtube.Poller{
+		Client:     yt,
+		ChannelID:  cfg.YTChannelID,
+		Keyword:    cfg.Keyword,
+		InsideWord: cfg.InsideWord,
+		Fuzzy:      cfg.Fuzzy,
+		ReplyText:  cfg.YTReplyText,
+		LinkURL:    cfg.LinkURL,
+		Lookback:   time.Duration(cfg.YTLookbackHours) * time.Hour,
+		Interval:   time.Duration(cfg.YTPollSeconds) * time.Second,
+		MaxReplies: cfg.YTMaxReplies,
+		Seen:       dedup.New(8192),
 	}
-
+	wg.Add(1)
 	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-		close(jobs)
+		defer wg.Done()
+		poller.Run(ctx)
 	}()
+	log.Printf("youtube poll on channel=%s every=%ds", cfg.YTChannelID, cfg.YTPollSeconds)
+}
 
-	log.Printf("listening addr=%s keyword=%s ig_user=%s graph=%s/%s comments=%t live=%t dms=%t",
-		cfg.Addr(), cfg.Keyword, cfg.IGUserID, cfg.GraphBaseURL, cfg.GraphVersion, cfg.Comments, cfg.LiveComments, cfg.DMs)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("server: %s", err.Error())
+func startTikTok(ctx context.Context, cfg config.Config, wg *sync.WaitGroup) {
+	tt := tiktok.New(cfg.TTAPIBaseURL, cfg.TTClientKey, cfg.TTClientSecret, cfg.TTRefreshToken, nil)
+	mineCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	_, _, _, mineErr := tt.ListVideos(mineCtx, cfg.TTOpenID, "")
+	cancel()
+	if mineErr != nil {
+		log.Printf("tiktok account check failed: %s", mineErr.Error())
 	}
-	wg.Wait()
+	if mine := tt.OpenID(); mine != "" && mine != cfg.TTOpenID {
+		log.Printf("tiktok account mismatch token=%s env=%s", mine, cfg.TTOpenID)
+		return
+	}
+	poller := &tiktok.Poller{
+		Client:     tt,
+		OpenID:     cfg.TTOpenID,
+		Keyword:    cfg.Keyword,
+		InsideWord: cfg.InsideWord,
+		Fuzzy:      cfg.Fuzzy,
+		ReplyText:  cfg.TTReplyText,
+		LinkURL:    cfg.LinkURL,
+		Lookback:   time.Duration(cfg.TTLookbackHours) * time.Hour,
+		Interval:   time.Duration(cfg.TTPollSeconds) * time.Second,
+		MaxReplies: cfg.TTMaxReplies,
+		Seen:       dedup.New(8192),
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		poller.Run(ctx)
+	}()
+	log.Printf("tiktok poll on open_id=%s every=%ds", cfg.TTOpenID, cfg.TTPollSeconds)
 }
 
 func deliver(client *meta.Client, seen *dedup.Set, cfg config.Config, job webhook.Job) {
