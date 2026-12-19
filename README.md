@@ -1,14 +1,32 @@
 # mychat
 
-A small keyword responder. Instagram is a webhook: when someone comments your keyword, it sends them one private DM. YouTube and TikTok are pollers: the same keyword gets one public reply, because those platforms cannot send the Instagram-style private reply. You choose the word, the message, and which extras are on. Nothing in the default message is a promotion.
+A small keyword responder for your own Instagram, YouTube, and TikTok accounts. Fill in one platform, or any combination. You choose the word, the message, and which extras are on. Nothing in the default message is a promotion.
+
+| Platform | How it listens | What it sends |
+| --- | --- | --- |
+| Instagram | Webhook | One private DM. Public replies stay off unless you turn them on. |
+| YouTube | Poller, about once a minute | One public reply. YouTube has no comment webhooks and no DMs. |
+| TikTok | Poller, about once a minute | One public reply. TikTok comment-to-DM is limited, so this process posts a public reply. |
 
 Instagram adds its own line, “messaged you about a comment you made on their post,” and the See Post link. This service only sends the message under that.
 
-On Instagram it does not reply in public unless you turn a public reply on. It does not message anyone who has not commented or, if you enable it, DM'd the keyword.
-
 On YouTube and TikTok the public reply is `INVITE_TEXT`, plus `LINK_URL` on its own line when that link is set. Each person gets that reply once per video.
 
-The process listens on **port 53117**. Put nginx with HTTPS in front of it. Meta will not call a bare HTTP address. YouTube and TikTok do not need a public webhook.
+The process listens on **port 53117**. Instagram needs nginx with HTTPS in front of it. Meta will not call a bare HTTP address. YouTube and TikTok do not need a public webhook.
+
+## Layout
+
+```text
+cmd/server          process, healthcheck, YouTube auth, TikTok auth
+internal/config     .env loading and checks
+internal/keyword    matching
+internal/webhook    Instagram webhook
+internal/meta       Instagram Graph calls
+internal/youtube    YouTube poller and OAuth
+internal/tiktok     TikTok poller and OAuth
+internal/dedup      one reply per comment or person
+.env.example        every setting
+```
 
 ## Run
 
@@ -19,6 +37,8 @@ docker compose up -d --build --force-recreate
 docker compose logs -f
 ```
 
+On macOS or Linux, use `cp .env.example .env`.
+
 `--force-recreate` is required after every `.env` edit. A plain `up` leaves the old environment in the existing container.
 
 `http://127.0.0.1:53117/health` returns `ok` once one complete platform is set. Instagram needs the four Meta/IG secrets. YouTube needs the four YT secrets. TikTok needs the four TT secrets. A half-filled platform keeps the process up and unhealthy. A blank `.env` does the same instead of restarting. Do not publish `/health` on the public site.
@@ -27,48 +47,100 @@ The container is `restart: unless-stopped`. Docker itself has to start on boot (
 
 If you change `PORT`, change the published port in `docker-compose.yml` too. The compose file pins `PORT=53117` so the healthcheck and the published port stay the same.
 
+A YouTube-only or TikTok-only setup still listens on 53117 for `/health`. It does not serve `/webhook`.
+
+## Adjust
+
+The usual edits are in `.env`:
+
+| Change this | To do this |
+| --- | --- |
+| `KEYWORD` | Listen for a different word. Default `INFO`. |
+| `INVITE_TEXT` | Change the Instagram DM, and the YouTube/TikTok reply when `YT_REPLY_TEXT` or `TT_REPLY_TEXT` is blank. |
+| `LINK_URL` | Add an Instagram button, and append the same link to a blank YouTube/TikTok reply. |
+| `YT_REPLY_TEXT` / `TT_REPLY_TEXT` | Use different public copy on that platform. |
+| `MATCH_INSIDE_WORD` / `MATCH_FUZZY` | Loosen matching. Both are off by default. |
+| Platform secrets | Turn Instagram, YouTube, or TikTok on or off. Leave a platform blank to skip it. |
+
+Put a code or link on its own line inside `INVITE_TEXT` if you want it easy to copy. Then recreate the container.
+
 ## Configure
 
 Every behavior is a variable in `.env`. `on` and `off` are the only switch values.
+
+### Shared
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `KEYWORD` | `INFO` | Letters and digits. Matched in any case. |
 | `MATCH_INSIDE_WORD` | `off` | `on` also matches the keyword inside a longer word. |
 | `MATCH_FUZZY` | `off` | `on` also matches one insertion, deletion, substitution, or swapped pair (`infp` for `info`, `macth` for `match`). |
+| `INVITE_TEXT` | `Thanks for commenting.` | Instagram DM body, and the default YouTube/TikTok reply. 1–640 bytes. |
+| `LINK_URL` | empty | `https` link. On Instagram it becomes a button. On YouTube and TikTok it is added under the reply. |
+| `LINK_TITLE` | `Open` | Instagram button label, 1–20 characters. Used only when `LINK_URL` is set. |
+| `PORT` | `53117` | |
+| `BIND` | `0.0.0.0` | |
+
+### Instagram
+
+Leave the four Instagram secrets blank to skip Instagram.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `META_APP_SECRET` | empty | Meta app secret. At least 32 characters. |
+| `META_VERIFY_TOKEN` | empty | Webhook verify token. At least 24 characters. |
+| `IG_ACCESS_TOKEN` | empty | Instagram access token. At least 40 characters. |
+| `IG_USER_ID` | empty | Instagram account id. 5–32 digits. |
+| `IG_USERNAME` | empty | Skip comments from this username. |
 | `COMMENTS` | `on` | DM people who comment the keyword. |
 | `LIVE_COMMENTS` | `off` | Same DM for live comments, only while the live is on. |
 | `DMS` | `off` | Reply when someone DMs the keyword. |
-| `INVITE_TEXT` | `Thanks for commenting.` | The DM body. 1–640 bytes. |
-| `LINK_URL` | empty | `https` link. Empty sends plain text. |
-| `LINK_TITLE` | `Open` | Button label, 1–20 characters. Used only when `LINK_URL` is set. |
 | `PUBLIC_ON_SENT` | `off` | After a comment DM is accepted, reply under the comment. |
 | `PUBLIC_SENT_TEXT` | `@{user} sent!` | That reply. `{user}` becomes `@username`. |
 | `PUBLIC_ON_BLOCKED` | `off` | If Instagram refuses the DM, reply under the comment instead. |
 | `PUBLIC_BLOCKED_TEXT` | see `.env.example` | Same placeholders, plus `{keyword}`. |
 | `PUBLIC_QUIET_OVER` | `20` | When the comment is longer than this and the hit was only a fuzzy typo, send the DM and skip the public reply. `0` disables that skip. |
-| `IG_USERNAME` | empty | Skip comments from this username. |
 | `GRAPH_BASE_URL` | `https://graph.facebook.com` | `https://graph.instagram.com` for Instagram Login. |
 | `GRAPH_API_VERSION` | `v27.0` | |
 | `IG_TOKEN_REFRESH` | `off` | `on` only for an Instagram Login token on `graph.instagram.com`. |
-| `PORT` | `53117` | |
-| `BIND` | `0.0.0.0` | |
-| `YT_REPLY_TEXT` | invite, plus link | Public YouTube reply. |
-| `YT_POLL_SECONDS` | `60` | How often to check YouTube comments. |
-| `YT_LOOKBACK_HOURS` | `24` | Ignore older YouTube comments. |
-| `YT_MAX_REPLIES` | `150` | Daily YouTube reply cap. |
-| `TT_REPLY_TEXT` | invite, plus link | Public TikTok reply. |
-| `TT_POLL_SECONDS` | `60` | How often to check TikTok comments. Minimum 60. |
-| `TT_LOOKBACK_HOURS` | `24` | Ignore older TikTok comments. |
-| `TT_MAX_REPLIES` | `150` | Daily TikTok reply cap. |
 
-At least one of `COMMENTS`, `LIVE_COMMENTS`, or `DMS` must be `on` when Instagram is enabled. Leave a platform's secrets blank to skip that platform.
+At least one of `COMMENTS`, `LIVE_COMMENTS`, or `DMS` must be `on` when Instagram is enabled. A second DM after a comment is not available. See below.
 
-Secret minimums, reported by length if they fail: `META_APP_SECRET` 32, `META_VERIFY_TOKEN` 24, `IG_ACCESS_TOKEN` 40, `IG_USER_ID` 5–32 digits.
+### YouTube
 
-Put a code or link on its own line inside `INVITE_TEXT` if you want it easy to copy. A second DM after a comment is not available. See below.
+Leave the four YouTube secrets blank to skip YouTube.
 
-## Meta app
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `YT_CLIENT_ID` | empty | Google OAuth client id. 8–256 characters. |
+| `YT_CLIENT_SECRET` | empty | Google OAuth client secret. 8–256 characters. |
+| `YT_REFRESH_TOKEN` | empty | From `-youtube-auth`. 20–2048 characters. |
+| `YT_CHANNEL_ID` | empty | Channel id starting with `UC`. |
+| `YT_REPLY_TEXT` | invite, plus link | Public YouTube reply. 1–10000 bytes. |
+| `YT_POLL_SECONDS` | `60` | How often to check YouTube comments. 15–3600. |
+| `YT_LOOKBACK_HOURS` | `24` | Ignore older YouTube comments. 1–168. |
+| `YT_MAX_REPLIES` | `150` | Daily YouTube reply cap. 1–200. |
+| `YT_API_BASE_URL` | `https://youtube.googleapis.com` | `https://www.googleapis.com` is also allowed. |
+
+### TikTok
+
+Leave the four TikTok secrets blank to skip TikTok.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `TT_CLIENT_KEY` | empty | TikTok App ID. 4–128 characters. |
+| `TT_CLIENT_SECRET` | empty | TikTok app secret. 8–256 characters. |
+| `TT_REFRESH_TOKEN` | empty | From `-tiktok-auth`. 20–2048 characters. |
+| `TT_OPEN_ID` | empty | TikTok `open_id` from `-tiktok-auth`. |
+| `TT_REPLY_TEXT` | invite, plus link | Public TikTok reply. 1–1200 characters. |
+| `TT_POLL_SECONDS` | `60` | How often to check TikTok comments. 60–3600. |
+| `TT_LOOKBACK_HOURS` | `24` | Ignore older TikTok comments. 1–168. |
+| `TT_MAX_REPLIES` | `150` | Daily TikTok reply cap. 1–200. |
+| `TT_API_BASE_URL` | `https://business-api.tiktok.com` | |
+
+Secret checks report length, not the secret itself.
+
+## Instagram
 
 Use a professional Instagram account (business or creator), set to public. A new Meta app uses **Unified Login**. You do not need a Facebook Page, and you do not need a registered company. You do need a business portfolio, which is a folder in Meta Business Suite.
 
@@ -168,6 +240,8 @@ Default daily cap is 150 replies. After a rate-limit error the poller waits five
 
 ## nginx
 
+Instagram needs this. YouTube and TikTok do not.
+
 TLS stays on the public host. Proxy to the computer running the container over HTTP. The container does not speak TLS. Forward `X-Hub-Signature-256` unchanged.
 
 ```nginx
@@ -200,10 +274,15 @@ Meta’s verify button sends `GET /webhook?hub.mode=subscribe&hub.verify_token=.
 
 ## Behavior
 
+Matching is the same on every platform:
+
 - Default matching is a whole word, any case. `info`, `Info!`, and `please INFO` count. `information` does not.
 - `MATCH_INSIDE_WORD=on` makes `information` count.
 - `MATCH_FUZZY=on` makes a one-letter misspelling count, including a swapped pair. Words that are merely one letter away, such as `watch` for `match`, count too. That is why it is off by default.
 - Zero-width characters are ignored, so they cannot hide the word.
+
+### Instagram
+
 - A comment gets one private reply. That is the only DM Meta allows for that comment. A second message after it is a normal DM. Instagram rejects it until the person replies, and it can also fail with “not the thread owner” when the inbox owns the thread. This service does not send that second message.
 - `LINK_URL` turns the DM into one button under the text. The button opens that URL.
 - `PUBLIC_ON_SENT=on` adds one public reply under the comment after the DM is accepted. The default text is `@username sent!`.
@@ -213,7 +292,21 @@ Meta’s verify button sends `GET /webhook?hub.mode=subscribe&hub.verify_token=.
 - Meta retries are ignored after a successful send.
 - The send happens in the background. The webhook answers as soon as the event is queued.
 - Logs include the comment id or user id and Graph’s status code. They do not include the token, the app secret, or the comment text.
-- YouTube and TikTok use the same `KEYWORD`, `MATCH_INSIDE_WORD`, and `MATCH_FUZZY` rules. A nested match is answered on that parent thread. One reply per person per video.
+
+### YouTube
+
+- A nested keyword is answered on that parent thread, because the API replies to the top-level comment.
+- A nested match is answered only when that parent thread is still inside the lookback window, because YouTube orders threads by the original comment time.
+- One reply per person per video. A later keyword from the same person on the same video is ignored.
+- The poller does not answer comments older than `YT_LOOKBACK_HOURS`.
+- Logs include the parent comment id and YouTube’s status. They do not include tokens or comment text.
+
+### TikTok
+
+- A nested keyword is answered on that parent thread.
+- One reply per person per video. A later keyword from the same person on the same video is ignored.
+- The poller checks the latest 20 videos, reads the newest comments on each, and does not answer comments older than `TT_LOOKBACK_HOURS`.
+- Logs include the parent comment id and TikTok’s status. They do not include tokens or comment text.
 
 ## Security
 
@@ -226,9 +319,13 @@ Meta’s verify button sends `GET /webhook?hub.mode=subscribe&hub.verify_token=.
 ## When something looks wrong
 
 - `config: META_APP_SECRET is N characters` means the value is too short. An empty value and a short placeholder fail the same check. The log prints the length, not the secret.
+- `config: YouTube needs YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN, and YT_CHANNEL_ID` means that platform is only half filled. TikTok and Instagram use the same check.
 - After editing `.env`, recreate the container. `docker compose up -d` alone keeps the old environment.
 - A subscribe URL opened in the browser is a GET and does not subscribe the account.
 - Invalid OAuth from `graph.instagram.com` with a new app means the token is Unified Login. Point `GRAPH_BASE_URL` at `graph.facebook.com`.
 - One 404 on `GET /` is the wrong path. A comment is `POST /webhook`.
 - “The action is invalid since it's not the thread owner” is conversation routing, not a bad token. Set the default app as described above. The first comment DM can still succeed while a later DM fails.
 - A phone number that Instagram shows in Accounts Center can still be “not associated” on the developer phone form. That form checks the Facebook account you are logged into, not a number that only exists on Instagram.
+- `youtube auth failed, re-run -youtube-auth` or `tiktok auth failed, re-run -tiktok-auth` means the refresh token is no longer accepted.
+- `youtube channel mismatch` or `tiktok account mismatch` means the token belongs to a different account than the id in `.env`. The poller stays off until those match.
+- `youtube quota exceeded` waits until midnight Pacific. `tiktok rate limited` waits five minutes.
